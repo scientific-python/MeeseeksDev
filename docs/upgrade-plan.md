@@ -4,17 +4,31 @@ A plan to bring MeeseeksDev back to a healthy state **slowly and safely**:
 small changes, each one deployed and observed on Heroku before the next one
 starts. Tick boxes as steps land; add notes (PR links, dates, surprises) inline.
 
+## Where things run
+
+- **Production** deploys from `scientific-python/MeeseeksDev` `main`.
+- **Staging** deploys from the `Carreau/MeeseeksDev` fork `main`, as a
+  separate Heroku app with its **own GitHub App and bot name** (e.g.
+  `meeseeksdev-staging`), so it never answers mentions meant for the
+  production bot.
+- Changes flow fork → upstream: they are tried on staging first, then sent
+  upstream as a PR. The fork's `main` should never drift from upstream for
+  long: after each upstream merge, fast-forward the fork to upstream `main`.
+
 ## Ground rules
 
 - **One concern per PR.** A PR either changes behaviour, upgrades a
   dependency, or refactors, never more than one of these. Formatting-only
   churn gets its own PR.
-- **Every PR goes through the same loop:**
-  1. CI green (tests, pre-commit, zizmor).
-  1. Merge to `main`.
-  1. Deploy to **staging**, run the smoke test below.
-  1. Promote to **production**, watch `heroku logs -t` for errors for at
-     least a day of normal traffic before merging the next behaviour change.
+- **Every change goes through the same loop:**
+  1. PR on the fork, CI green (tests, pre-commit, zizmor).
+  1. Merge to the fork's `main`: staging deploys it.
+  1. Run the smoke test below on staging.
+  1. Open the same change as a PR on `scientific-python/MeeseeksDev`; merge:
+     production deploys it.
+  1. Smoke test production, watch `heroku logs -t` for errors for at least a
+     day of normal traffic before sending the next behaviour change
+     upstream.
   1. If anything looks wrong: `heroku rollback -a <app>` first, investigate
      after.
 - Prefer adding a test *before* changing the code it covers.
@@ -31,23 +45,29 @@ starts. Tick boxes as steps land; add notes (PR links, dates, surprises) inline.
 ## Phase 0: safety net (no runtime change)
 
 - [x] Sync fork with `scientific-python/MeeseeksDev` `main`.
-- [x] Rename default branch `master` → `main` (CI only triggers on `main`).
+- [x] Rename the fork's default branch `master` → `main`, like upstream (CI
+  only triggers on `main`).
 - [x] Pin actions to SHAs, `permissions: {}`, no persisted credentials,
   Dependabot cooldown.
 - [x] zizmor in its own workflow (`.github/workflows/zizmor.yml`).
-- [ ] **Heroku after the branch rename:** if the app uses GitHub-integration
-  automatic deploys, they still point at `master`; switch them to `main`
-  (Deploy tab). Tick "Wait for CI to pass before deploy".
 - [ ] Note the current production release (`heroku releases -a <app>`) as the
-  known-good rollback target.
-- [ ] Branch ruleset on `main`: require the `Tests` and `zizmor` checks, no
-  force-push.
-- [ ] Staging app: a second Heroku app (or a Heroku pipeline with
-  staging → production promotion) on the same stack (`heroku-26`), with its
-  **own GitHub App and bot name** (e.g. `meeseeksdev-staging`) and the same
-  `WEBHOOK_SECRET` as production. Set `FORWARD_STAGING_URL` on production to
-  the staging `/webhook` URL: staging then sees real traffic but only acts
-  on mentions of its own name, in repos where its App is installed.
+  known-good rollback target, and check who can run `heroku rollback` on the
+  production app.
+- [ ] Production app: check whether deploys are automatic from upstream
+  `main` and whether "Wait for CI to pass before deploy" is ticked.
+- [ ] Staging app: create it on the same stack as production (`heroku-26`),
+  with automatic deploys from the fork's `main` (and "Wait for CI to pass").
+  Create a second GitHub App for it and install it on a test repo.
+- [ ] Optional, real traffic on staging: set `FORWARD_STAGING_URL` on
+  production to the staging `/webhook` URL, and give staging the same
+  `WEBHOOK_SECRET` as production. Staging then receives every event but only
+  acts on mentions of its own name, in repos where its App is installed.
+  Best done after the Phase 1 fix (forward only after the signature check)
+  is in production; staging checks signatures itself either way.
+- [ ] Branch ruleset on `main` (fork and upstream): require the `Tests` and
+  `zizmor` checks, no force-push.
+- [ ] Send the Phase 0 CI changes (SHA pinning, permissions, zizmor workflow)
+  upstream.
 - [ ] Tests for what later phases touch: webhook signature check, config
   loading from env, command parsing (`process_mentioning_comment`),
   permission checks (allow/deny lists, superusers).
