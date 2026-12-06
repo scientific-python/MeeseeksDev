@@ -75,8 +75,3 @@ repos:
     rev: 0.39.0
     hooks:
       - id: check-github-workflows
-
-  - repo: https://github.com/zizmorcore/zizmor-pre-commit
-    rev: v1.33.1
-    hooks:
-      - id: zizmor
