@@ -1,0 +1,312 @@
+"""
+End-to-end dispatch: a signed webhook comes in, the right command runs (or
+does not), with GitHub replaced by an in-memory fake.
+
+These pin down today's behaviour, so that later changes (for example running
+commands off the request path) can be checked against them.
+"""
+
+import base64
+import hmac
+import json
+
+import httpx
+import pytest
+import tornado.web
+
+from ..meeseeksbox.core import Authenticator, Config, WebHookHandler
+from ..meeseeksbox.scopes import admin, everyone, pr_author, write
+from ..meeseeksbox.utils import Session
+
+SECRET = "s3cret"
+BOT = "meeseeksdev"
+API = "https://api.github.com"
+COMMENTS_URL = f"{API}/repos/org/repo/issues/1/comments"
+PR_URL = f"{API}/repos/org/repo/pulls/1"
+
+
+class FakeGitHub:
+    """State shared by every FakeSession of a test."""
+
+    def __init__(self):
+        self.permissions: dict = {}  # user -> "none" | "read" | "write" | "admin"
+        self.repo_config: dict | None = None  # content of .meeseeksdev.yml, as a dict
+        self.prs: dict = {}
+        self.labels: dict = {}
+        self.calls: list = []
+        self.comments: list = []
+
+    def respond(self, method, url, json_body):
+        self.calls.append((method, url))
+        request = httpx.Request(method, url)
+        if method == "POST" and url == COMMENTS_URL:
+            self.comments.append(json_body["body"])
+            return httpx.Response(201, json={}, request=request)
+        if url.endswith("/permission"):
+            user = url.split("/collaborators/")[1].split("/")[0]
+            perm = self.permissions.get(user, "none")
+            return httpx.Response(200, json={"permission": perm}, request=request)
+        if url.endswith("/contents/.meeseeksdev.yml"):
+            if self.repo_config is None:
+                return httpx.Response(404, json={}, request=request)
+            import yaml
+
+            content = base64.encodebytes(yaml.safe_dump(self.repo_config).encode()).decode()
+            return httpx.Response(200, json={"content": content}, request=request)
+        if url in self.prs:
+            return httpx.Response(200, json=self.prs[url], request=request)
+        if url in self.labels:
+            return httpx.Response(200, json=self.labels[url], request=request)
+        raise AssertionError(f"unexpected GitHub call {method} {url}")
+
+
+class FakeSession(Session):
+    github: FakeGitHub
+
+    def ghrequest(self, method, url, json=None, **kwargs):
+        response = self.github.respond(method, url, json)
+        if kwargs.get("raise_for_status", True):
+            response.raise_for_status()
+        return response
+
+
+class Recorder:
+    def __init__(self):
+        self.calls: list = []
+
+    def make(self, scope, *, let_author=False):
+        def command(*, session, payload, arguments, local_config=None):
+            self.calls.append((name, arguments, local_config))
+
+        name = scope.__name__
+        command.__name__ = name
+        command = scope(command)
+        if let_author:
+            command = pr_author(command)
+        return command
+
+
+@pytest.fixture
+def github():
+    return FakeGitHub()
+
+
+@pytest.fixture
+def recorder():
+    return Recorder()
+
+
+@pytest.fixture
+def config():
+    return Config(
+        integration_id=100,
+        key=None,
+        botname=BOT,
+        personal_account_token="foo",
+        personal_account_name="bar",
+        forward_staging_url="",
+        webhook_secret=SECRET,
+        user_denylist=["spammer"],
+        superusers=["boss"],
+    )
+
+
+@pytest.fixture
+def app(github, recorder, config):
+    auth = Authenticator(100, None, "foo", "bar", config.superusers)
+    FakeSession.github = github
+    auth._session_class = FakeSession
+    actions = {
+        "hello": recorder.make(everyone),
+        "push": recorder.make(write),
+        "authorpush": recorder.make(write, let_author=True),
+        "danger": recorder.make(admin),
+    }
+    return tornado.web.Application(
+        [(r"/webhook", WebHookHandler, {"actions": actions, "config": config, "auth": auth})]
+    )
+
+
+def comment_payload(body, user="alice", pull_request=False):
+    issue = {
+        "number": 1,
+        "comments_url": COMMENTS_URL,
+        "user": {"login": "author"},
+    }
+    if pull_request:
+        issue["pull_request"] = {"url": PR_URL}
+    return {
+        "action": "created",
+        "installation": {"id": 1},
+        "repository": {"full_name": "org/repo", "name": "repo", "owner": {"login": "org"}},
+        "issue": issue,
+        "comment": {"user": {"login": user}, "body": body},
+        "sender": {"login": user},
+    }
+
+
+async def deliver(client, payload, event="issue_comment"):
+    body = json.dumps(payload).encode()
+    sig = "sha1=" + hmac.new(SECRET.encode(), body, "sha1").hexdigest()
+    headers = {"X-Hub-Signature": sig, "X-GitHub-Event": event}
+    return await client.fetch(
+        "/webhook", method="POST", body=body, headers=headers, raise_error=False
+    )
+
+
+async def test_everyone_command_runs_with_arguments(http_server_client, github, recorder):
+    response = await deliver(http_server_client, comment_payload("@meeseeksdev hello world"))
+    assert response.code == 200
+    assert recorder.calls == [("everyone", "world", {})]
+
+
+async def test_commands_are_case_insensitive(http_server_client, recorder):
+    await deliver(http_server_client, comment_payload("@MeeseeksDev HELLO"))
+    assert recorder.calls == [("everyone", None, {})]
+
+
+async def test_several_commands_run_in_order(http_server_client, github, recorder):
+    github.permissions["alice"] = "write"
+    await deliver(http_server_client, comment_payload("@meeseeksdev hello\n@meeseeksdev push x"))
+    assert [c[0] for c in recorder.calls] == ["everyone", "write"]
+
+
+async def test_insufficient_permission_is_refused(http_server_client, github, recorder):
+    github.permissions["alice"] = "write"
+    response = await deliver(http_server_client, comment_payload("@meeseeksdev danger"))
+    assert response.code == 200
+    assert recorder.calls == []
+    assert len(github.comments) == 1
+    assert "you do not seem to be allowed" in github.comments[0]
+
+
+async def test_sufficient_permission_is_granted(http_server_client, github, recorder):
+    github.permissions["alice"] = "admin"
+    await deliver(http_server_client, comment_payload("@meeseeksdev danger"))
+    assert recorder.calls == [("admin", None, {})]
+    assert github.comments == []
+
+
+async def test_superuser_is_admin_without_asking_github(http_server_client, github, recorder):
+    await deliver(http_server_client, comment_payload("@meeseeksdev danger", user="Boss"))
+    assert recorder.calls == [("admin", None, {})]
+    assert not any(url.endswith("/permission") for _, url in github.calls)
+
+
+async def test_repo_config_can_grant_a_command(http_server_client, github, recorder):
+    github.permissions["alice"] = "read"
+    github.repo_config = {"users": {"alice": {"can": ["danger"]}}}
+    await deliver(http_server_client, comment_payload("@meeseeksdev danger"))
+    assert recorder.calls == [("admin", None, {})]
+
+
+async def test_repo_config_can_grant_everyone(http_server_client, github, recorder):
+    github.repo_config = {
+        "special": {"everyone": {"can": ["push"], "config": {"push": {"only": "this"}}}}
+    }
+    await deliver(http_server_client, comment_payload("@meeseeksdev push"))
+    assert recorder.calls == [("write", None, {"only": "this"})]
+
+
+async def test_unknown_command_is_ignored(http_server_client, github, recorder):
+    response = await deliver(http_server_client, comment_payload("@meeseeksdev frobnicate"))
+    assert response.code == 200
+    assert recorder.calls == []
+    assert github.comments == []
+
+
+async def test_no_mention_no_github_calls(http_server_client, github, recorder):
+    await deliver(http_server_client, comment_payload("just a normal comment"))
+    assert recorder.calls == []
+    assert github.calls == []
+
+
+async def test_own_comments_are_ignored(http_server_client, github, recorder):
+    payload = comment_payload("@meeseeksdev hello", user="meeseeksdev[bot]")
+    await deliver(http_server_client, payload)
+    assert recorder.calls == []
+
+
+async def test_other_bots_are_ignored(http_server_client, github, recorder):
+    await deliver(http_server_client, comment_payload("@meeseeksdev hello", user="other[bot]"))
+    assert recorder.calls == []
+
+
+async def test_denylisted_user_is_blocked(http_server_client, github, recorder):
+    response = await deliver(
+        http_server_client, comment_payload("@meeseeksdev hello", user="spammer")
+    )
+    assert response.body == b"Blocked user."
+    assert recorder.calls == []
+
+
+def pr(head_owner):
+    head: dict
+    if head_owner is None:  # the fork the PR came from was deleted
+        head = {"repo": None, "user": None}
+    else:
+        head = {"repo": {"full_name": f"{head_owner}/repo"}, "user": {"login": head_owner}}
+    return {"head": head, "maintainer_can_modify": True}
+
+
+async def test_pr_author_can_use_author_commands(http_server_client, github, recorder):
+    github.permissions["author"] = "read"
+    github.prs[PR_URL] = pr("author")
+    payload = comment_payload("@meeseeksdev authorpush", user="author", pull_request=True)
+    await deliver(http_server_client, payload)
+    assert recorder.calls == [("write", None, {})]
+
+
+async def test_pr_author_cannot_use_other_commands(http_server_client, github, recorder):
+    github.permissions["author"] = "read"
+    github.prs[PR_URL] = pr("author")
+    payload = comment_payload("@meeseeksdev push", user="author", pull_request=True)
+    await deliver(http_server_client, payload)
+    assert recorder.calls == []
+    assert len(github.comments) == 1
+
+
+async def test_pr_from_deleted_fork_does_not_crash(http_server_client, github, recorder):
+    github.permissions["author"] = "read"
+    github.prs[PR_URL] = pr(None)
+    payload = comment_payload("@meeseeksdev authorpush", user="author", pull_request=True)
+    response = await deliver(http_server_client, payload)
+    assert response.code == 200
+    assert recorder.calls == []
+
+
+def merged_payload(base_ref="main", label_description="on-merge: push to 1.x"):
+    label_url = f"{API}/repos/org/repo/labels/backport"
+    return label_url, {
+        "action": "closed",
+        "installation": {"id": 1},
+        "repository": {"full_name": "org/repo", "name": "repo", "owner": {"login": "org"}},
+        "pull_request": {
+            "number": 1,
+            "url": PR_URL,
+            "merged": True,
+            "merged_by": {"login": "maintainer"},
+            "labels": [{"url": label_url}],
+            "milestone": None,
+            "base": {"ref": base_ref},
+            "comments_url": COMMENTS_URL,
+        },
+        "sender": {"login": "maintainer"},
+    }
+
+
+async def test_on_merge_label_triggers_command(http_server_client, github, recorder):
+    github.permissions["maintainer"] = "write"
+    github.prs[PR_URL] = pr("contributor")
+    label_url, payload = merged_payload()
+    github.labels[label_url] = {"description": "on-merge: push to 1.x"}
+    await deliver(http_server_client, payload, event="pull_request")
+    assert recorder.calls == [("write", "to 1.x", {})]
+
+
+async def test_on_merge_ignored_when_not_targeting_main(http_server_client, github, recorder):
+    github.permissions["maintainer"] = "write"
+    label_url, payload = merged_payload(base_ref="1.x")
+    github.labels[label_url] = {"description": "on-merge: push to 1.x"}
+    await deliver(http_server_client, payload, event="pull_request")
+    assert recorder.calls == []
