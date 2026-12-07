@@ -122,6 +122,10 @@ def load_config_from_env():
     config["forward_staging_url"] = os.environ.get("FORWARD_STAGING_URL", "")
     print("saw config forward", config["forward_staging_url"])
 
+    # Where to post usage counts (see meeseeksbox/usage.py), e.g.
+    # "MeeseeksBox/logs#1". Unset: counts are only logged.
+    config["usage_report_issue"] = os.environ.get("USAGE_REPORT_ISSUE", "")
+
     # Despite their names, this are not __your__ account, but an account created
     # for some functionalities of mr-meeseeks. Indeed, github does not allow
     # cross repositories pull-requests with Applications, so I use a personal

@@ -17,6 +17,7 @@ ENV_VARS = [
     "PERSONAL_ACCOUNT_NAME",
     "PERSONAL_ACCOUNT_TOKEN",
     "SUPERUSERS",
+    "USAGE_REPORT_ISSUE",
 ]
 
 
@@ -47,6 +48,7 @@ def test_minimal(env):
     assert config.port == 5000
     assert config.forward_staging_url == ""
     assert config.superusers == []
+    assert config.usage_report_issue == ""
     assert config.key is None
 
 
@@ -101,3 +103,8 @@ def test_superusers_parsing(env):
 def test_forward_staging_url(env):
     env.setenv("FORWARD_STAGING_URL", "https://example.invalid/webhook")
     assert load_config_from_env().forward_staging_url == "https://example.invalid/webhook"
+
+
+def test_usage_report_issue(env):
+    env.setenv("USAGE_REPORT_ISSUE", "MeeseeksBox/logs#1")
+    assert load_config_from_env().usage_report_issue == "MeeseeksBox/logs#1"

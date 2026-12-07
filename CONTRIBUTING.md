@@ -84,6 +84,7 @@ Optionally:
 
 ```
 SUPERUSERS="<comma separated github usernames>"
+USAGE_REPORT_ISSUE="<org/repo#number of an issue to post usage counts to>"
 ```
 
 Superusers are treated as administrators on every repository the bot is
@@ -93,6 +94,13 @@ their commands on repositories they do not have admin rights to. A leading
 `@` is accepted and the comparison is case insensitive, so
 `SUPERUSERS="@Carreau"` and `SUPERUSERS="carreau"` are equivalent. Leave it
 unset to give nobody special treatment.
+
+`USAGE_REPORT_ISSUE` turns on usage reporting: the bot counts which commands
+are used, on which repository, and how they were allowed (GitHub permission,
+superuser, PR author, `.meeseeksdev.yml`, or refused), and posts the counts as
+a comment on that issue every 6 hours and when the dyno stops. No user names
+are recorded. The app must be installed on that repository. Each command is
+also logged as a `usage: {...}` line.
 
 ### Code Styling
 
