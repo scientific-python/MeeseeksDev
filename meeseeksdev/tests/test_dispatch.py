@@ -233,6 +233,15 @@ async def test_other_bots_are_ignored(http_server_client, github, recorder):
     assert recorder.calls == []
 
 
+async def test_bot_comment_without_issue_is_ignored(http_server_client, github, recorder):
+    # e.g. a bot commenting on a commit (commit_comment): no issue, no PR.
+    payload = comment_payload("deployed", user="other[bot]")
+    del payload["issue"]
+    response = await deliver(http_server_client, payload, event="commit_comment")
+    assert response.code == 200
+    assert recorder.calls == []
+
+
 async def test_denylisted_user_is_blocked(http_server_client, github, recorder):
     response = await deliver(
         http_server_client, comment_payload("@meeseeksdev hello", user="spammer")
