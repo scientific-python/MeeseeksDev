@@ -271,6 +271,9 @@ class WebHookHandler(MainHandler):
             installation = payload.get("installation", None)
             issue = payload.get("issue", {})
             no_issue_number = red + "<no issue number>" + normal
+            # commit_comment / discussion_comment events have neither: keep the
+            # log lines below from failing with an UnboundLocalError (500).
+            what = "issues"
             if not issue:
                 pull_request = payload.get("pull_request", {})
                 if pull_request:
