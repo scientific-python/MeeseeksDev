@@ -55,6 +55,8 @@ class FakeGitHub:
 
             content = base64.encodebytes(yaml.safe_dump(self.repo_config).encode()).decode()
             return httpx.Response(200, json={"content": content}, request=request)
+        if method == "DELETE" and "/git/refs/heads/" in url:
+            return httpx.Response(204, request=request)
         if url in self.prs:
             return httpx.Response(200, json=self.prs[url], request=request)
         if url in self.labels:
@@ -68,6 +70,12 @@ class FakeSession(Session):
     def ghrequest(self, method, url, json=None, **kwargs):
         response = self.github.respond(method, url, json)
         if kwargs.get("raise_for_status", True):
+            response.raise_for_status()
+        return response
+
+    def personal_request(self, method, url, json=None, raise_for_status=True):
+        response = self.github.respond(method, url, json)
+        if raise_for_status:
             response.raise_for_status()
         return response
 
@@ -335,6 +343,61 @@ async def test_on_merge_ignored_when_not_targeting_main(http_server_client, gith
     github.labels[label_url] = {"description": "on-merge: push to 1.x"}
     await deliver(http_server_client, payload, event="pull_request")
     assert recorder.calls == []
+
+
+# Closed backport Pull Requests have their fork branch deleted.
+
+
+def closed_backport_payload(head_owner="bar", head_ref="auto-backport-of-pr-7-on-1.x", merged=True):
+    return {
+        "action": "closed",
+        "installation": {"id": 1},
+        "repository": {"full_name": "org/repo", "name": "repo", "owner": {"login": "org"}},
+        "pull_request": {
+            "number": 2,
+            "url": f"{API}/repos/org/repo/pulls/2",
+            "merged": merged,
+            "merged_by": {"login": "maintainer"} if merged else None,
+            "labels": [],
+            "milestone": None,
+            "base": {"ref": "1.x"},
+            "head": {
+                "ref": head_ref,
+                "repo": {"full_name": f"{head_owner}/repo", "owner": {"login": head_owner}},
+            },
+            "comments_url": COMMENTS_URL,
+        },
+        "sender": {"login": "maintainer"},
+    }
+
+
+@pytest.mark.parametrize("merged", [True, False])
+async def test_closed_backport_deletes_its_branch(http_server_client, github, merged):
+    await deliver(http_server_client, closed_backport_payload(merged=merged), event="pull_request")
+    assert github.calls == [
+        ("DELETE", f"{API}/repos/bar/repo/git/refs/heads/auto-backport-of-pr-7-on-1.x")
+    ]
+
+
+@pytest.mark.parametrize(
+    "head_owner, head_ref",
+    [
+        ("contributor", "auto-backport-of-pr-7-on-1.x"),  # someone else's fork
+        ("bar", "my-feature"),  # the bot account, but not a branch the bot named
+    ],
+)
+async def test_other_closed_prs_keep_their_branch(http_server_client, github, head_owner, head_ref):
+    payload = closed_backport_payload(head_owner=head_owner, head_ref=head_ref)
+    await deliver(http_server_client, payload, event="pull_request")
+    assert not [c for c in github.calls if c[0] == "DELETE"]
+
+
+async def test_closed_pr_from_deleted_fork(http_server_client, github):
+    payload = closed_backport_payload()
+    payload["pull_request"]["head"]["repo"] = None
+    response = await deliver(http_server_client, payload, event="pull_request")
+    assert response.code == 200
+    assert github.calls == []
 
 
 # Commands run on the background worker, not in the request.

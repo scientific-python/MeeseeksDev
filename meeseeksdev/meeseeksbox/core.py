@@ -15,7 +15,7 @@ import yaml
 from tornado.ioloop import IOLoop
 from yieldbreaker import YieldBreaker
 
-from . import usage
+from . import forks, usage
 from .scopes import Permission
 from .utils import (
     ACCEPT_HEADER_SYMMETRA,
@@ -357,6 +357,7 @@ class WebHookHandler(MainHandler):
                 merged = is_pr.get("merged", None)
                 action = is_pr.get("action", None)
                 if is_pr:
+                    self.delete_backport_branch(payload)
                     merged_by = is_pr.get("merged_by", {})
                     if merged_by is None:
                         merged_by = {}
@@ -439,6 +440,25 @@ class WebHookHandler(MainHandler):
     #     Or:
     #       - If pull-request, the requester is the author.
     #     """
+
+    def delete_backport_branch(self, payload: dict) -> None:
+        """Delete the fork branch of a backport Pull Request that was just closed.
+
+        Merged or not, the branch is of no further use: asking for the backport
+        again pushes a fresh one, and used to fail while the old one was there.
+        """
+        pull_request = payload.get("pull_request") or {}
+        found = forks.bot_backport_branch(pull_request, self.config.personal_account_name)
+        installation_id = (payload.get("installation") or {}).get("id")
+        if not found or installation_id is None:
+            return
+        fork, branch = found
+        session = self.auth.session(installation_id)
+        description = f"deleting {fork}:{branch}"
+        print(f"    :: queued {description}")
+        command_executor.submit(
+            _run_logged, description, forks.delete_branch, session, fork, branch
+        )
 
     def dispatch_in_background(
         self, body: str, payload: dict, user: str, source: str = usage.COMMENT

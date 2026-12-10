@@ -17,6 +17,7 @@ from unittest import mock
 
 import git
 
+from . import forks
 from .scopes import admin, everyone, write
 from .utils import Session, add_event, fix_comment_body, fix_issue_body, run
 
@@ -992,6 +993,12 @@ If these instructions are inaccurate, feel free to [suggest an improvement](http
         # Push the backported work
         print("== Pushing work....:")
         succeeded = True
+        fork = f"{session.personal_account_name}/{repo_name}"
+        # Start the branch on the fork at the commit we cherry-picked onto, so
+        # the push only has to send the backport commit (see forks.py).
+        seeded = forks.seed_branch(
+            session, fork, remote_submit_branch, repo.git.rev_parse("workbranch~1")
+        )
         try:
             print(f"Trying to push to {remote_submit_branch} of {session.personal_account_name}")
             repo.remotes[session.personal_account_name].push(
@@ -1013,6 +1020,8 @@ If these instructions are inaccurate, feel free to [suggest an improvement](http
             )
             print(e)
             succeeded = False
+            if seeded:
+                forks.delete_branch(session, fork, remote_submit_branch)
 
         repo.git.checkout(default_branch)
         repo.branches.workbranch.delete(repo, "workbranch", force=True)
