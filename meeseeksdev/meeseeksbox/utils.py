@@ -9,7 +9,7 @@ import shlex
 import subprocess
 import time
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any, Dict, Optional, Sequence, cast
+from typing import Any, Dict, Optional, Sequence, Union, cast
 
 import httpx
 import jwt
@@ -84,7 +84,7 @@ def summarise(names: Sequence[str], limit: int = 4) -> str:
     return f"{len(names)} {plural}: {shown}"
 
 
-def run(cmd, **kwargs):
+def run(cmd: Union[str, list[str]], **kwargs: Any) -> subprocess.CompletedProcess:
     """Print a command and then run it."""
     if isinstance(cmd, str):
         cmd = shlex.split(cmd)
