@@ -9,13 +9,14 @@ commands off the request path) can be checked against them.
 import base64
 import hmac
 import json
+import threading
 
 import httpx
 import pytest
 import tornado.web
 
 from ..meeseeksbox import usage
-from ..meeseeksbox.core import Authenticator, Config, WebHookHandler
+from ..meeseeksbox.core import Authenticator, Config, WebHookHandler, command_executor
 from ..meeseeksbox.scopes import admin, everyone, pr_author, write
 from ..meeseeksbox.utils import Session
 
@@ -74,9 +75,11 @@ class FakeSession(Session):
 class Recorder:
     def __init__(self):
         self.calls: list = []
+        self.threads: list = []
 
     def make(self, scope, *, let_author=False):
         def command(*, session, payload, arguments, local_config=None):
+            self.threads.append(threading.current_thread().name)
             self.calls.append((name, arguments, local_config))
 
         name = scope.__name__
@@ -146,13 +149,25 @@ def comment_payload(body, user="alice", pull_request=False):
     }
 
 
-async def deliver(client, payload, event="issue_comment"):
+def settle():
+    """Wait until every queued command has run.
+
+    There is a single command worker, so once a no-op submitted now has run,
+    everything queued before it has too.
+    """
+    command_executor.submit(lambda: None).result(timeout=10)
+
+
+async def deliver(client, payload, event="issue_comment", wait=True):
     body = json.dumps(payload).encode()
     sig = "sha1=" + hmac.new(SECRET.encode(), body, "sha1").hexdigest()
     headers = {"X-Hub-Signature": sig, "X-GitHub-Event": event}
-    return await client.fetch(
+    response = await client.fetch(
         "/webhook", method="POST", body=body, headers=headers, raise_error=False
     )
+    if wait:
+        settle()
+    return response
 
 
 async def test_everyone_command_runs_with_arguments(http_server_client, github, recorder):
@@ -320,6 +335,75 @@ async def test_on_merge_ignored_when_not_targeting_main(http_server_client, gith
     github.labels[label_url] = {"description": "on-merge: push to 1.x"}
     await deliver(http_server_client, payload, event="pull_request")
     assert recorder.calls == []
+
+
+# Commands run on the background worker, not in the request.
+
+
+async def test_webhook_is_answered_before_the_command_finishes(http_server_client, app):
+    started, release = threading.Event(), threading.Event()
+    done = []
+
+    def slow(*, session, payload, arguments, local_config=None):
+        started.set()
+        release.wait(timeout=10)
+        done.append(arguments)
+
+    actions = app.wildcard_router.rules[0].target_kwargs["actions"]
+    actions["slow"] = everyone(slow)
+    try:
+        response = await deliver(
+            http_server_client, comment_payload("@meeseeksdev slow down"), wait=False
+        )
+        assert response.code == 200
+        assert started.wait(timeout=10)
+        assert done == []  # still running after the webhook was answered
+    finally:
+        release.set()
+    settle()
+    assert done == ["down"]
+
+
+async def test_commands_run_on_the_worker_thread(http_server_client, recorder):
+    await deliver(http_server_client, comment_payload("@meeseeksdev hello"))
+    assert recorder.threads and all(t.startswith("command") for t in recorder.threads)
+
+
+async def test_failing_command_does_not_stop_the_next(http_server_client, app, recorder, capsys):
+    def boom(*, session, payload, arguments, local_config=None):
+        raise RuntimeError("kaboom")
+
+    actions = app.wildcard_router.rules[0].target_kwargs["actions"]
+    actions["boom"] = everyone(boom)
+    response = await deliver(http_server_client, comment_payload("@meeseeksdev boom"))
+    assert response.code == 200
+    await deliver(http_server_client, comment_payload("@meeseeksdev hello"))
+    assert recorder.calls == [("everyone", None, {})]
+    out = capsys.readouterr()
+    assert "kaboom" in out.err
+    assert "failed" in out.out
+
+
+async def test_commands_run_one_at_a_time_in_order(http_server_client, app):
+    running: list = []
+    seen: list = []
+    overlap: list = []
+
+    def track(*, session, payload, arguments, local_config=None):
+        if running:
+            overlap.append(arguments)
+        running.append(arguments)
+        threading.Event().wait(0.05)
+        seen.append(arguments)
+        running.pop()
+
+    actions = app.wildcard_router.rules[0].target_kwargs["actions"]
+    actions["track"] = everyone(track)
+    for i in range(3):
+        await deliver(http_server_client, comment_payload(f"@meeseeksdev track {i}"), wait=False)
+    settle()
+    assert seen == ["0", "1", "2"]
+    assert overlap == []
 
 
 # Usage counting: every dispatched command is recorded with how it was allowed.
