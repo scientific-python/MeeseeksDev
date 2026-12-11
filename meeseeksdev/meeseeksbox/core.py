@@ -3,6 +3,7 @@ import hmac
 import inspect
 import json
 import re
+import threading
 import time
 import traceback
 from asyncio import Future
@@ -15,7 +16,7 @@ import yaml
 from tornado.ioloop import IOLoop
 from yieldbreaker import YieldBreaker
 
-from . import forks, usage
+from . import forks, janitor, usage
 from .scopes import Permission
 from .utils import (
     ACCEPT_HEADER_SYMMETRA,
@@ -61,6 +62,38 @@ def _run_logged(description, fn, *args):
         print(f"    :: finished {description} in {time.monotonic() - started:.1f}s")
 
 
+# Work queued on `command_executor` that has not finished yet, and when the
+# last of it did: the fork janitor only runs once the bot has been idle.
+_activity_lock = threading.Lock()
+_pending_commands = 0
+_last_command_done = time.monotonic()
+
+
+def _command_done(description, fn, *args):
+    global _pending_commands, _last_command_done
+    try:
+        _run_logged(description, fn, *args)
+    finally:
+        with _activity_lock:
+            _pending_commands -= 1
+            _last_command_done = time.monotonic()
+
+
+def submit_command(description, fn, *args):
+    """Queue `fn(*args)` on the command worker, counting it as activity."""
+    global _pending_commands
+    with _activity_lock:
+        _pending_commands += 1
+    print(f"    :: queued {description}")
+    return command_executor.submit(_command_done, description, fn, *args)
+
+
+def idle_for(seconds: float) -> bool:
+    """Whether no command is queued or running, and none finished in the last `seconds`."""
+    with _activity_lock:
+        return _pending_commands == 0 and time.monotonic() - _last_command_done >= seconds
+
+
 class Config:
     key = None
     botname = None
@@ -75,6 +108,8 @@ class Config:
     superusers: list = []
     # Issue to post usage counts to, e.g. "MeeseeksBox/logs#1"; empty: off.
     usage_report_issue = ""
+    # Seconds between fork clean-up steps while idle (see janitor.py); 0: off.
+    fork_janitor_interval = 0
 
     def __init__(self, **kwargs):
         self.__dict__.update(kwargs)
@@ -454,21 +489,15 @@ class WebHookHandler(MainHandler):
             return
         fork, branch = found
         session = self.auth.session(installation_id)
-        description = f"deleting {fork}:{branch}"
-        print(f"    :: queued {description}")
-        command_executor.submit(
-            _run_logged, description, forks.delete_branch, session, fork, branch
-        )
+        submit_command(f"deleting {fork}:{branch}", forks.delete_branch, session, fork, branch)
 
     def dispatch_in_background(
         self, body: str, payload: dict, user: str, source: str = usage.COMMENT
     ) -> None:
         """Queue `dispatch_on_mention` on the command worker and return at once."""
         repo = payload.get("repository", {}).get("full_name", "<unknown repo>")
-        description = f"commands from {user} on {repo}"
-        print(f"    :: queued {description}")
-        command_executor.submit(
-            _run_logged, description, self.dispatch_on_mention, body, payload, user, source
+        submit_command(
+            f"commands from {user} on {repo}", self.dispatch_on_mention, body, payload, user, source
         )
 
     def dispatch_on_mention(
@@ -782,6 +811,38 @@ class MeeseeksBox:
         print(yellow, "stopping soon...", normal)
         io_loop.add_timeout(time.time() + 5, stop_loop)
 
+    def start_janitor(self) -> None:
+        """Clean the bot's forks one step at a time, when idle (see janitor.py)."""
+        interval = self.config.fork_janitor_interval
+        if not interval or not self.config.personal_account_token:
+            print("fork janitor: off")
+            return
+        print(f"fork janitor: one step every {interval}s when idle")
+        fork_janitor = janitor.ForkJanitor(
+            janitor.TokenRequester(self.config.personal_account_token),
+            self.config.personal_account_name,
+        )
+        running = threading.Event()
+
+        def step() -> None:
+            try:
+                print("    [janitor]", fork_janitor.step())
+            except Exception:
+                print(red + "    [janitor] step failed" + normal)
+                traceback.print_exc()
+            finally:
+                running.clear()
+
+        def tick() -> None:
+            # Steps are not counted as activity, so they don't hold each other
+            # back; a command arriving during one waits for that step only.
+            if running.is_set() or not idle_for(interval):
+                return
+            running.set()
+            command_executor.submit(step)
+
+        tornado.ioloop.PeriodicCallback(tick, 1000 * interval).start()
+
     def start(self):
         self.application = tornado.web.Application(
             [
@@ -817,6 +878,8 @@ class MeeseeksBox:
                 report_periodically, 1000 * 60 * 60 * 6
             )
             usage_callback.start()
+
+        self.start_janitor()
 
         loop = IOLoop.instance()
         loop.add_callback(self.auth._build_auth_id_mapping)

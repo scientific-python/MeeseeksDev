@@ -126,6 +126,10 @@ def load_config_from_env():
     # "MeeseeksBox/logs#1". Unset: counts are only logged.
     config["usage_report_issue"] = os.environ.get("USAGE_REPORT_ISSUE", "")
 
+    # Seconds between steps of the fork clean-up (meeseeksbox/janitor.py),
+    # which only runs once no command has run for that long. 0 turns it off.
+    config["fork_janitor_interval"] = int(os.environ.get("FORK_JANITOR_INTERVAL", 60))
+
     # Despite their names, this are not __your__ account, but an account created
     # for some functionalities of mr-meeseeks. Indeed, github does not allow
     # cross repositories pull-requests with Applications, so I use a personal
