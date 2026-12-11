@@ -18,6 +18,7 @@ ENV_VARS = [
     "PERSONAL_ACCOUNT_TOKEN",
     "SUPERUSERS",
     "USAGE_REPORT_ISSUE",
+    "FORK_JANITOR_INTERVAL",
 ]
 
 
@@ -49,6 +50,7 @@ def test_minimal(env):
     assert config.forward_staging_url == ""
     assert config.superusers == []
     assert config.usage_report_issue == ""
+    assert config.fork_janitor_interval == 60
     assert config.key is None
 
 
@@ -108,3 +110,8 @@ def test_forward_staging_url(env):
 def test_usage_report_issue(env):
     env.setenv("USAGE_REPORT_ISSUE", "MeeseeksBox/logs#1")
     assert load_config_from_env().usage_report_issue == "MeeseeksBox/logs#1"
+
+
+def test_fork_janitor_interval(env):
+    env.setenv("FORK_JANITOR_INTERVAL", "0")
+    assert load_config_from_env().fork_janitor_interval == 0
