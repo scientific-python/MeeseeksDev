@@ -85,7 +85,12 @@ def test_startup_mapping_skips_uninstalled(monkeypatch):
     auth = FakeAuth(["lukapitamic"])
     monkeypatch.setattr(auth, "list_installations", lambda: INSTALLATIONS[:2])
     walked = []
-    monkeypatch.setattr(auth, "_update_installation", lambda i: walked.append(i["id"]) or "")
+
+    def update(installation):
+        walked.append(installation["id"])
+        return ""
+
+    monkeypatch.setattr(auth, "_update_installation", update)
     auth._build_auth_id_mapping()
     assert walked == [1]
 
@@ -139,7 +144,9 @@ def test_delete_forks_of_only_targets_and_never_installed(capsys):
     )
     assert deleted == ["bot/pystuff", "bot/astro"]
     assert requester.deleted == ["pystuff", "astro"]
-    assert "[uninstall] deleted fork bot/pystuff (of LukaPitamic/pystuff)" in capsys.readouterr().out
+    assert (
+        "[uninstall] deleted fork bot/pystuff (of LukaPitamic/pystuff)" in capsys.readouterr().out
+    )
 
 
 def test_delete_forks_of_reports_refusals(capsys):
