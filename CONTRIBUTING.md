@@ -85,6 +85,8 @@ Optionally:
 ```
 SUPERUSERS="<comma separated github usernames>"
 USAGE_REPORT_ISSUE="<org/repo#number of an issue to post usage counts to>"
+UNINSTALL_ACCOUNTS="<comma separated account logins or installation ids>"
+UNINSTALL_DELETE_FORKS="1"
 ```
 
 Superusers are treated as administrators on every repository the bot is
@@ -101,6 +103,22 @@ superuser, PR author, `.meeseeksdev.yml`, or refused), and posts the counts as
 a comment on that issue every 6 hours and when the dyno stops. No user names
 are recorded. The app must be installed on that repository. Each command is
 also logged as a `usage: {...}` line.
+
+`UNINSTALL_ACCOUNTS` uninstalls the app from those accounts when the bot
+starts (`DELETE /app/installations/{id}`), e.g. to drop installations that
+never sent a command. Logins match case-insensitively; an installation id also
+works. Each deletion is logged as `Installation <id> (<account>): uninstalled`;
+names without an installation are logged and skipped. It only runs at startup,
+not when the installation list is refreshed later, so an account that
+reinstalls keeps its installation until the next restart: unset the variable
+once the uninstalls show in the log.
+
+With `UNINSTALL_DELETE_FORKS=1` the bot then also deletes the personal
+account's forks whose upstream belongs to one of those accounts (logged as
+`[uninstall] deleted fork ...`). A fork of an account that still has an
+installation is never deleted. The personal token needs the `delete_repo`
+scope; without it each deletion is logged as refused (403) and nothing else
+happens.
 
 ### Code Styling
 

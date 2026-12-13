@@ -110,6 +110,10 @@ class Config:
     usage_report_issue = ""
     # Seconds between fork clean-up steps while idle (see janitor.py); 0: off.
     fork_janitor_interval = 0
+    # Account logins (or installation ids) to uninstall the app from at startup.
+    uninstall_accounts: list = []
+    # Also delete the personal account's forks of those accounts' repositories.
+    uninstall_delete_forks = False
 
     def __init__(self, **kwargs):
         self.__dict__.update(kwargs)
@@ -775,6 +779,7 @@ class MeeseeksBox:
             self.config.personal_account_token,
             self.config.personal_account_name,
             self.config.superusers,
+            self.config.uninstall_accounts,
         )
 
     def sig_handler(self, sig, frame):
@@ -882,5 +887,27 @@ class MeeseeksBox:
         self.start_janitor()
 
         loop = IOLoop.instance()
-        loop.add_callback(self.auth._build_auth_id_mapping)
+        loop.add_callback(self.startup_mapping)
         loop.start()
+
+    def startup_mapping(self) -> None:
+        self.auth._build_auth_id_mapping()
+        if self.config.uninstall_delete_forks:
+            pool.submit(self.delete_uninstalled_forks)
+
+    def delete_uninstalled_forks(self) -> None:
+        """Delete the bot's forks of repositories whose owner was uninstalled."""
+        owners = self.auth.uninstalled_owners
+        if not owners or not self.config.personal_account_token:
+            return
+        print("[uninstall] deleting forks of", ", ".join(sorted(owners)))
+        try:
+            forks.delete_forks_of(
+                janitor.TokenRequester(self.config.personal_account_token),
+                self.config.personal_account_name,
+                owners,
+                keep=self.auth.installed_owners,
+            )
+        except Exception:
+            print(red + "[uninstall] deleting forks failed" + normal)
+            traceback.print_exc()
