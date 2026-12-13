@@ -19,6 +19,8 @@ ENV_VARS = [
     "SUPERUSERS",
     "USAGE_REPORT_ISSUE",
     "FORK_JANITOR_INTERVAL",
+    "UNINSTALL_ACCOUNTS",
+    "UNINSTALL_DELETE_FORKS",
 ]
 
 
@@ -52,6 +54,8 @@ def test_minimal(env):
     assert config.usage_report_issue == ""
     assert config.fork_janitor_interval == 60
     assert config.key is None
+    assert config.uninstall_accounts == []
+    assert config.uninstall_delete_forks is False
 
 
 def test_port(env):
@@ -115,3 +119,13 @@ def test_usage_report_issue(env):
 def test_fork_janitor_interval(env):
     env.setenv("FORK_JANITOR_INTERVAL", "0")
     assert load_config_from_env().fork_janitor_interval == 0
+
+
+def test_uninstall_accounts_parsing(env):
+    env.setenv("UNINSTALL_ACCOUNTS", " aragilar, @LukaPitamic,,12345 ")
+    assert load_config_from_env().uninstall_accounts == ["aragilar", "LukaPitamic", "12345"]
+
+
+def test_uninstall_delete_forks(env):
+    env.setenv("UNINSTALL_DELETE_FORKS", "1")
+    assert load_config_from_env().uninstall_delete_forks is True

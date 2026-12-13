@@ -134,6 +134,7 @@ class Authenticator:
         personal_account_token: Optional[str],
         personal_account_name: Optional[str],
         superusers: Sequence[str] = (),
+        uninstall_accounts: Sequence[str] = (),
     ):
         self.since = int(datetime.datetime.now().timestamp())
         self.duration = 60 * 10
@@ -146,6 +147,13 @@ class Authenticator:
         self.idmap: Dict[str, str] = {}
         self._org_idmap: Dict[str, str] = {}
         self._session_class = Session
+        # Account logins (or installation ids) whose installation of the app
+        # is deleted the first time installations are listed, i.e. at startup.
+        self.uninstall_accounts = frozenset(a.lower() for a in uninstall_accounts)
+        # Logins from `uninstall_accounts` that have no installation any more
+        # (uninstalled now, or earlier), and logins that still have one.
+        self.uninstalled_owners: set = set()
+        self.installed_owners: set = set()
 
     def session(self, installation_id: str) -> "Session":
         """
@@ -205,6 +213,7 @@ class Authenticator:
             return
 
         all_installations = self.list_installations()
+        all_installations = self._uninstall_listed(all_installations)
 
         # An organisation can suspend the app rather than uninstall it. The
         # installation still exists and is still listed, but minting a token
@@ -245,6 +254,68 @@ class Authenticator:
             f"Mapped {len(self.idmap)} repositories over "
             f"{len(self._installations)} installations{skipped} in {elapsed:.1f}s"
         )
+
+    def _uninstall_listed(self, installations: list) -> list:
+        """
+        Delete the installations named in `uninstall_accounts`.
+
+        Matches the account login, case-insensitively, or the installation id.
+        Names without a current installation are logged and skipped, so the
+        list can stay set across restarts. Runs once per process: the mapping
+        is rebuilt whenever someone installs the app, and an account that
+        reinstalls after the bot started should keep its installation.
+
+        Returns the installations that were not deleted.
+        """
+        wanted = self.uninstall_accounts
+        if not wanted:
+            return installations
+        self.uninstall_accounts = frozenset()
+
+        kept = []
+        seen = set()
+        for installation in installations:
+            if not isinstance(installation, dict):
+                kept.append(installation)
+                continue
+            iid = installation.get("id")
+            account = (installation.get("account") or {}).get("login", "?")
+            names = {account.lower(), str(iid)} & wanted
+            if not names:
+                kept.append(installation)
+                continue
+            seen |= names
+            try:
+                response = self._integration_authenticated_request(
+                    "DELETE", f"https://api.github.com/app/installations/{iid}"
+                )
+            except Exception as e:
+                print(f"Installation {iid} ({account}): uninstall failed: {e!r}")
+                kept.append(installation)
+                continue
+            if response.status_code == 204:
+                print(f"Installation {iid} ({account}): uninstalled")
+                self.uninstalled_owners.add(account.lower())
+            elif response.status_code == 404:
+                print(f"Installation {iid} ({account}): already gone")
+                self.uninstalled_owners.add(account.lower())
+            else:
+                print(
+                    f"Installation {iid} ({account}): uninstall failed: "
+                    f"{response.status_code} {response.text[:200]}"
+                )
+                kept.append(installation)
+
+        for name in sorted(wanted - seen):
+            print(f"Uninstall {name}: no current installation, skipped")
+            if not name.isdigit():
+                # Probably uninstalled on an earlier start: its forks may
+                # still be there if deleting them failed or was off then.
+                self.uninstalled_owners.add(name)
+        self.installed_owners = {
+            (i.get("account") or {}).get("login", "").lower() for i in kept if isinstance(i, dict)
+        }
+        return kept
 
     def _update_installation(self, installation):
         iid = installation["id"]

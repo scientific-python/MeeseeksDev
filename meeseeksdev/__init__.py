@@ -148,6 +148,26 @@ def load_config_from_env():
     if config["superusers"]:
         print("superusers:", ", ".join(config["superusers"]))
 
+    # Comma separated account logins (or installation ids) to uninstall the
+    # app from when the bot starts, e.g. installations that never sent a
+    # command. Matching is case-insensitive; names with no installation are
+    # skipped. Unset it once done, or the accounts are uninstalled again should
+    # they reinstall and the bot restart.
+    config["uninstall_accounts"] = [
+        a.strip().lstrip("@")
+        for a in os.environ.get("UNINSTALL_ACCOUNTS", "").split(",")
+        if a.strip().lstrip("@")
+    ]
+    if config["uninstall_accounts"]:
+        print("uninstalling at startup:", ", ".join(config["uninstall_accounts"]))
+    # Set to 1 to also delete the personal account's forks of repositories
+    # owned by those accounts (needs the token's delete_repo scope).
+    config["uninstall_delete_forks"] = os.environ.get("UNINSTALL_DELETE_FORKS", "") in (
+        "1",
+        "true",
+        "yes",
+    )
+
     return Config(**config).validate()
 
 
