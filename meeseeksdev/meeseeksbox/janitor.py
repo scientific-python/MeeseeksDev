@@ -5,8 +5,9 @@ on the command worker only when no command is queued or has run for a while
 (see `core.MeeseeksBox.start`), so they never compete with a backport.
 
 A round goes through every fork the personal account owns. For each fork it
-first fast-forwards the fork's default branch to the upstream default branch,
-so that the fork keeps a recent ref to push against, then deletes its
+first moves the fork's default branch to the upstream default branch (a
+fast-forward, or a reset when the two have diverged), so that the fork keeps a
+recent ref to push against, then deletes its
 `auto-backport-of-pr-*` branches one per step, skipping any that an open Pull
 Request still uses. Once every fork is done it waits a day and starts again,
 which picks up whatever the close hook missed (the bot down, a PR closed
@@ -109,20 +110,38 @@ class ForkJanitor:
         return f"{self.fork}: {forwarded}, {len(self.branches)} backport branches to look at"
 
     def _forward_default_branch(self, fork_branch: str, parent_branch: str) -> str:
-        """Fast-forward the fork's default branch to upstream's. Never forces."""
+        """Move the fork's default branch to upstream's default branch.
+
+        Fast-forward when possible. When the fork's branch has diverged (it
+        has commits upstream doesn't, typically because upstream rewrote or
+        renamed its default branch years ago), reset it to upstream: the bot
+        never commits to its forks' default branches, and a stale one only
+        makes pushes slower. The old commit is logged so it can be restored.
+        """
         ref = self._get(f"{API}/repos/{self.parent}/git/ref/heads/{parent_branch}")
         sha = ref["object"]["sha"]
+        url = f"{API}/repos/{self.fork}/git/refs/heads/{fork_branch}"
         resp = self.requester.personal_request(
-            "PATCH",
-            f"{API}/repos/{self.fork}/git/refs/heads/{fork_branch}",
-            json={"sha": sha, "force": False},
-            raise_for_status=False,
+            "PATCH", url, json={"sha": sha, "force": False}, raise_for_status=False
         )
+        target = f"{self.parent}@{parent_branch} ({sha[:8]})"
         if resp.status_code == 200:
-            return f"{fork_branch} forwarded to {self.parent}@{parent_branch} ({sha[:8]})"
-        # 422 "Update is not a fast forward": the fork's branch has commits
-        # upstream doesn't. Leave it to a person.
-        return f"{fork_branch} not forwarded ({resp.status_code})"
+            return f"{fork_branch} forwarded to {target}"
+        if resp.status_code != 422:
+            return f"{fork_branch} not forwarded ({resp.status_code})"
+        # 422 "Update is not a fast forward" (or the branch is gone).
+        old = self.requester.personal_request("GET", url, raise_for_status=False)
+        if old.status_code == 404:
+            self.requester.personal_request(
+                "POST",
+                f"{API}/repos/{self.fork}/git/refs",
+                json={"ref": f"refs/heads/{fork_branch}", "sha": sha},
+            )
+            return f"{fork_branch} recreated at {target}"
+        old.raise_for_status()
+        old_sha = old.json()["object"]["sha"]
+        self.requester.personal_request("PATCH", url, json={"sha": sha, "force": True})
+        return f"{fork_branch} reset to {target}, was {old_sha}"
 
     def _delete_next_branch(self) -> str:
         branch = self.branches.pop(0)
@@ -130,7 +149,9 @@ class ForkJanitor:
         # Ask right before deleting rather than trusting a list made earlier:
         # the same branch name is reused if a backport is requested again.
         open_prs = self._get(
-            f"{API}/repos/{self.parent}/pulls", head=f"{self.account}:{branch}", state="open"
+            f"{API}/repos/{self.parent}/pulls",
+            head=f"{self.account}:{branch}",
+            state="open",
         )
         if open_prs:
             return f"{self.fork}:{branch} kept, PR #{open_prs[0]['number']} is open"

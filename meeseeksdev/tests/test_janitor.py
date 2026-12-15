@@ -19,15 +19,29 @@ class FakeGitHub:
             {"name": "lib", "fork": True},
         ]
         self.forks = {
-            "bot/proj": {"default_branch": "master", "parent": "up/proj", "parent_default": "main"},
-            "bot/lib": {"default_branch": "main", "parent": "org/lib", "parent_default": "main"},
+            "bot/proj": {
+                "default_branch": "master",
+                "parent": "up/proj",
+                "parent_default": "main",
+            },
+            "bot/lib": {
+                "default_branch": "main",
+                "parent": "org/lib",
+                "parent_default": "main",
+            },
         }
         self.branches = {
-            "bot/proj": ["auto-backport-of-pr-1-on-1.x", "auto-backport-of-pr-2-on-1.x", "keep"],
+            "bot/proj": [
+                "auto-backport-of-pr-1-on-1.x",
+                "auto-backport-of-pr-2-on-1.x",
+                "keep",
+            ],
             "bot/lib": [],
         }
         self.open_heads = {"bot:auto-backport-of-pr-2-on-1.x": 42}
         self.not_fast_forward: set = set()
+        self.missing_default: set = set()
+        self.heads = {"bot/proj": "a" * 40, "bot/lib": "b" * 40}
 
     def personal_request(self, method, url, json=None, raise_for_status=True):
         self.calls.append((method, url.split("?")[0]))
@@ -53,12 +67,28 @@ class FakeGitHub:
                 )
             if path == f"/repos/{info['parent']}/git/ref/heads/{info['parent_default']}":
                 return ok({"object": {"sha": "f" * 40}})
-            if (
-                path == f"/repos/{fork}/git/refs/heads/{info['default_branch']}"
-                and method == "PATCH"
-            ):
-                assert json == {"sha": "f" * 40, "force": False}
-                return ok({}, 422 if fork in self.not_fast_forward else 200)
+            if path == f"/repos/{fork}/git/refs/heads/{info['default_branch']}":
+                if method == "GET":
+                    if fork in self.missing_default:
+                        return ok({"message": "Not Found"}, 404)
+                    return ok({"object": {"sha": self.heads[fork]}})
+                if method == "PATCH":
+                    assert json["sha"] == "f" * 40
+                    if not json["force"] and (
+                        fork in self.not_fast_forward or fork in self.missing_default
+                    ):
+                        return ok({"message": "Update is not a fast forward"}, 422)
+                    assert fork not in self.missing_default
+                    self.heads[fork] = json["sha"]
+                    return ok({})
+            if path == f"/repos/{fork}/git/refs" and method == "POST":
+                assert json == {
+                    "ref": f"refs/heads/{info['default_branch']}",
+                    "sha": "f" * 40,
+                }
+                self.missing_default.discard(fork)
+                self.heads[fork] = json["sha"]
+                return ok({}, 201)
             if path == f"/repos/{fork}/branches":
                 return ok([{"name": b} for b in self.branches[fork]])
             if path.startswith(f"/repos/{fork}/git/refs/heads/") and method == "DELETE":
@@ -107,12 +137,31 @@ def test_each_step_is_small():
     ]
 
 
-def test_not_fast_forward_is_left_alone():
+def test_diverged_default_branch_is_reset_to_upstream():
     github = FakeGitHub()
     github.not_fast_forward.add("bot/proj")
     janitor = ForkJanitor(github, "bot", clock=lambda: 0.0)
     janitor.step()
-    assert janitor.step().startswith("bot/proj: master not forwarded (422), 2 backport")
+    github.calls.clear()
+    assert janitor.step() == (
+        f"bot/proj: master reset to up/proj@main (ffffffff), was {'a' * 40}, "
+        "2 backport branches to look at"
+    )
+    assert github.heads["bot/proj"] == "f" * 40
+    # Tried a fast-forward first, and only forced after reading the old head.
+    patches = [c for c in github.calls if c[1].endswith("/git/refs/heads/master")]
+    assert [m for m, _ in patches] == ["PATCH", "GET", "PATCH"]
+
+
+def test_missing_default_branch_is_recreated():
+    github = FakeGitHub()
+    github.missing_default.add("bot/proj")
+    janitor = ForkJanitor(github, "bot", clock=lambda: 0.0)
+    janitor.step()
+    assert janitor.step().startswith(
+        "bot/proj: master recreated at up/proj@main (ffffffff), 2 backport"
+    )
+    assert github.heads["bot/proj"] == "f" * 40
 
 
 def test_waits_a_day_between_rounds():
